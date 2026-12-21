@@ -6,9 +6,12 @@
 //   node tools/status-note.mjs write  --key=<private.pem> --site="the name people know" --state=ok|partial|down \
 //                                      --text="one plain line" [--next="when the next note comes"] [--out=status]
 //   node tools/status-note.mjs verify --pub=<public.pem> [--dir=status]  the note is whole and signed by that key
+//   node tools/status-note.mjs apart <dir or note.json> <dir or note.json> ...  each site's notes use a key of their own
+//       : two sites whose notes share a key can be matched by anyone who compares them; write --apart=<the other
+//        site's dir or note.json> refuses to sign with that site's key
 //   node tools/status-note.mjs --selftest                                a throwaway key: a signed note passes; an edited
 //        line, an edited page, another key and an unsigned note are each refused
-// what it does not do: it does not publish. putting the folder on the outside host is one copy by hand (see the readme),
+// what it does not do: it does not publish. putting the folder on the outside host is one copy by hand (docs/status-note.md),
 // on purpose: on the bad day the main stack's own pipelines are what can't be trusted.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -76,6 +79,10 @@ export function verify(note, html, pub) {
     return { ok: true, why: `signed ${note.at}, state ${note.state}` };
   } catch (e) { return { ok: false, why: String(e.message || e).split('\n')[0] }; }
 }
+export const fingerprint = (pem) => crypto.createHash('sha256').update(crypto.createPublicKey(pem).export({ type: 'spki', format: 'der' })).digest('hex').slice(0, 16);
+// notes signed with the same key: [[a, b], ...] by name. a note with no key field is read as unknown, never as apart
+export function apart(notes) { const seen = new Map(), same = [], unknown = []; for (const [name, n] of notes) { if (!n || !n.key) { unknown.push(name); continue; } if (seen.has(n.key)) same.push([seen.get(n.key), name]); else seen.set(n.key, name); } return { same, unknown }; }
+const readNote = (p) => JSON.parse(fs.readFileSync(fs.existsSync(p) && fs.statSync(p).isDirectory() ? path.join(p, 'note.json') : p, 'utf8'));
 export function keygen() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
   return { pub: publicKey.export({ type: 'spki', format: 'pem' }), priv: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
@@ -100,6 +107,10 @@ function selftest() {
   try { fs.writeFileSync(path.join(tmp, 'index.html'), html); fs.writeFileSync(path.join(tmp, 'note.json'), JSON.stringify(note, null, 1));
     say(verify(JSON.parse(fs.readFileSync(path.join(tmp, 'note.json'), 'utf8')), fs.readFileSync(path.join(tmp, 'index.html'), 'utf8'), a.pub).ok, 'the two files read back from disk still pass');
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  const c = keygen(), n1 = write({ key: a.priv, site: 'one', state: 'ok', text: 't' }).note, n2 = write({ key: a.priv, site: 'two', state: 'ok', text: 't' }).note, n3 = write({ key: c.priv, site: 'two', state: 'ok', text: 't' }).note;
+  say(apart([['one', n1], ['two', n2]]).same.length === 1 && !apart([['one', n1], ['two', n3]]).same.length, 'two sites signing with one key are named; a key each passes');
+  say(apart([['one', n1], ['old', { site: 'x' }]]).unknown[0] === 'old', 'a note with no key field is unknown, never counted as apart');
+  say(n1.key === fingerprint(a.pub), 'a note names its key by the same short print keygen shows');
   console.log(`status note self test: ${ok} ok, ${bad} failed`); process.exit(bad ? 1 : 0);
 }
 
@@ -112,9 +123,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const out = path.resolve(val('--out') || '.'); const k = keygen(); fs.mkdirSync(out, { recursive: true });
       for (const f of ['status-key.pem', 'status-key.pub.pem']) if (fs.existsSync(path.join(out, f))) throw new Error(`${f} is already there; nothing written`);
       fs.writeFileSync(path.join(out, 'status-key.pem'), k.priv, { mode: 0o600 }); fs.writeFileSync(path.join(out, 'status-key.pub.pem'), k.pub);
-      console.log(`made status-key.pem (keep it in the password manager, never in a repo or a chat) and status-key.pub.pem (fine to share) in ${out}`);
+      console.log(`made status-key.pem (keep it in the password manager, never in a repo or a chat) and status-key.pub.pem (fine to share) in ${out}; its print is ${fingerprint(k.pub)}`);
     } else if (cmd === 'write') {
-      const kf = val('--key'); const { note, html } = write({ key: kf ? fs.readFileSync(kf) : null, site: val('--site'), state: val('--state'), text: val('--text'), next: val('--next') || '' });
+      const kf = val('--key'), other = val('--apart');
+      if (kf && other && readNote(path.resolve(other)).key === fingerprint(fs.readFileSync(kf))) throw new Error('that key already signs the other site\'s notes; each site keeps a key of its own (nothing written)');
+      const { note, html } = write({ key: kf ? fs.readFileSync(kf) : null, site: val('--site'), state: val('--state'), text: val('--text'), next: val('--next') || '' });
       const out = path.resolve(val('--out') || 'status'); fs.mkdirSync(out, { recursive: true });
       fs.writeFileSync(path.join(out, 'index.html'), html); fs.writeFileSync(path.join(out, 'note.json'), JSON.stringify(note, null, 1) + '\n');
       console.log(`wrote ${out}/index.html and note.json (${note.state}); copy both to the outside host`);
@@ -122,6 +135,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const dir = path.resolve(val('--dir') || 'status');
       const r = verify(JSON.parse(fs.readFileSync(path.join(dir, 'note.json'), 'utf8')), fs.readFileSync(path.join(dir, 'index.html'), 'utf8'), fs.readFileSync(val('--pub')));
       console.log(`status note: ${r.ok ? 'ok' : 'REFUSED'}, ${r.why}`); process.exit(r.ok ? 0 : 1);
-    } else { console.log('use: keygen | write | verify, or --selftest'); process.exit(2); }
+    } else if (cmd === 'apart') {
+      const paths = argv.filter((x) => !x.startsWith('--') && x !== 'apart'); if (paths.length < 2) throw new Error('give two or more notes (a folder or a note.json each)');
+      const r = apart(paths.map((p) => [p, readNote(path.resolve(p))]));
+      r.same.forEach(([x, y]) => console.log(`FAIL ${x} and ${y} are signed with one key, so anyone comparing them can tell they come from the same holder`));
+      r.unknown.forEach((x) => console.log(`FAIL ${x} names no key; write it again with this tool`));
+      console.log(r.same.length || r.unknown.length ? 'status note: not apart' : `status note: apart, ${paths.length} notes, ${paths.length} keys`); process.exit(r.same.length || r.unknown.length ? 1 : 0);
+    } else { console.log('use: keygen | write | verify | apart, or --selftest'); process.exit(2); }
   } catch (e) { console.error(`status note: ${e.message}`); process.exit(1); }
 }
